@@ -41,6 +41,19 @@ ADMIN_IDS = {
 ADMIN_HINTS = set()
 # Слова-команды тестового режима: пересланный следом пост бот только покажет в личке
 PREVIEW_WORDS = {"тест", "test", "проверка", "preview", "превью"}
+# Команды «куда публиковать» для следующего пересланного поста
+ONLY_WORDS = {
+    "вк": "VK", "vk": "VK", "только вк": "VK", "только vk": "VK", "вконтакте": "VK",
+    "макс": "MAX", "max": "MAX", "только макс": "MAX", "только max": "MAX",
+}
+
+
+def command_mode(text):
+    """Слово-команда в личке бота: preview, VK, MAX или None."""
+    t = (text or "").strip().lower().strip("/!.").strip()
+    if t in PREVIEW_WORDS:
+        return "preview"
+    return ONLY_WORDS.get(t)
 # Добавлять ли ссылку «Полная версия в Telegram», если какой-то файл не перенёсся
 ADD_TG_LINK = os.environ.get("ADD_TG_LINK") == "1"  # чаты админов, которым нужно ответить подсказкой
 
@@ -87,6 +100,7 @@ def collect_posts(updates):
         m = u.get("channel_post")
         reply_to = None
         preview_from = None
+        cmd_mode = None
         if m:
             if TG_CHANNEL_ID and str(m["chat"]["id"]) != TG_CHANNEL_ID:
                 print("Пост другого канала, пропускаю (не совпадает TG_CHANNEL_ID)")
@@ -106,16 +120,19 @@ def collect_posts(updates):
                 continue
             origin = m.get("forward_origin")
             if not origin:
-                if (m.get("text") or "").strip().lower().strip("/!.") in PREVIEW_WORDS:
-                    print("Команда «тест»: следующий пересланный пост только покажу, без публикации")
-                    preview_cmd[m["chat"]["id"]] = (u["update_id"], m.get("date", 0))
+                mode = command_mode(m.get("text"))
+                if mode:
+                    print("Команда «тест»: следующий пересланный пост только покажу, без публикации"
+                          if mode == "preview" else
+                          f"Команда «только {mode}»: следующий пересланный пост опубликую только в {mode}")
+                    preview_cmd[m["chat"]["id"]] = (u["update_id"], m.get("date", 0), mode)
                     continue
                 print("Сообщение от админа пришло не как пересылка поста, пропускаю")
                 ADMIN_HINTS.add(m["chat"]["id"])
                 continue
             print(f"Получена пересылка от админа (сообщение {m['message_id']})")
             reply_to = m["chat"]["id"]
-            preview_from = (preview_cmd.get(reply_to) or (None,))[0]
+            preview_from, _, cmd_mode = preview_cmd.get(reply_to) or (None, None, None)
             if origin.get("type") == "channel":
                 src_chat, src_msg_id = origin["chat"], origin["message_id"]
             else:
@@ -135,6 +152,7 @@ def collect_posts(updates):
                 "chat": src_chat,
                 "reply_to": reply_to,
                 "preview_cmd": preview_from,
+                "mode": cmd_mode,
                 "text": "",
                 "entities": [],
                 "media": [],
@@ -164,11 +182,12 @@ def collect_posts(updates):
             v = m["animation"]
             p["media"].append({"kind": "video", "file_id": v["file_id"], "size": v.get("file_size", 0)})
     # «тест» мог прийти сразу после пересылки (комментарий к пересылке): привязываем к ней
-    for chat_id, (uid, date) in list(preview_cmd.items()):
+    for chat_id, (uid, date, mode) in list(preview_cmd.items()):
         prev = [q for q in posts if q.get("reply_to") == chat_id and q["first_update"] < uid
                 and q.get("preview_cmd") is None and 0 <= date - q["last_date"] <= 10]
         if prev:
             prev[-1]["preview_cmd"] = uid
+            prev[-1]["mode"] = mode
             del preview_cmd[chat_id]
     PENDING_PREVIEW[:] = list(preview_cmd.values())
     return posts
@@ -1182,6 +1201,9 @@ def process(p):
         platforms.append("VK")
     if MAX_TOKEN and MAX_CHAT_ID:
         platforms.append("MAX")
+    if p.get("mode") in ("VK", "MAX"):  # команда «вк» / «макс»: только одна площадка
+        platforms = [x for x in platforms if x == p["mode"]]
+        print(f"  Публикую только в {p['mode']} (по команде)")
 
     with tempfile.TemporaryDirectory() as tmp:
         media, too_big = [], 0
@@ -1289,7 +1311,7 @@ def main():
     failed = False
 
     # «тест» пришёл, а пересылка за ним ещё нет: подождём её, чтобы случайно не опубликовать
-    hold = [uid for uid, date in PENDING_PREVIEW if time.time() - date < SETTLE_SECONDS]
+    hold = [uid for uid, date, _ in PENDING_PREVIEW if time.time() - date < SETTLE_SECONDS]
     if hold:
         confirm_to = min(hold) - 1
         print("Жду пересылку после команды «тест», вернусь на следующем запуске")
@@ -1303,7 +1325,7 @@ def main():
             if p.get("preview_cmd") is not None:
                 confirm_to = min(confirm_to, p["preview_cmd"] - 1)  # «тест» сохраняем вместе с альбомом
             break
-        if p.get("preview_cmd") is not None:
+        if p.get("mode") == "preview":
             try:
                 if not DRY_RUN:
                     send_preview(p)

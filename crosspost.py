@@ -631,17 +631,68 @@ def mask(value):
         print(f"::add-mask::{value}")
 
 
-def save_secret(name, value):
-    """Сохраняет значение в секрет репозитория (нужен секрет GH_PAT)."""
+def _save_secret_api(name, value):
+    """Сохраняет секрет напрямую через GitHub API (без программы gh)."""
+    from base64 import b64decode, b64encode
+
+    from nacl import encoding, public
+
+    repo = os.environ["GITHUB_REPOSITORY"]
+    headers = {"Authorization": f"Bearer {GH_PAT}", "Accept": "application/vnd.github+json",
+               "X-GitHub-Api-Version": "2022-11-28"}
+    api = f"https://api.github.com/repos/{repo}/actions/secrets"
+    r = requests.get(f"{api}/public-key", headers=headers, timeout=30)
+    if not r.ok:
+        raise RuntimeError(f"GitHub public-key: HTTP {r.status_code} {r.text[:200]}")
+    key = r.json()
+    box = public.SealedBox(public.PublicKey(key["key"].encode(), encoding.Base64Encoder()))
+    encrypted = b64encode(box.encrypt(value.encode())).decode()
+    r = requests.put(f"{api}/{name}", headers=headers, timeout=30,
+                     json={"encrypted_value": encrypted, "key_id": key["key_id"]})
+    if r.status_code not in (201, 204):
+        raise RuntimeError(f"GitHub save {name}: HTTP {r.status_code} {r.text[:200]}")
+
+
+def _save_secret_gh(name, value):
     import subprocess
 
-    if not GH_PAT:
-        raise RuntimeError("не задан секрет GH_PAT, не могу сохранить " + name)
-    subprocess.run(
+    r = subprocess.run(
         ["gh", "secret", "set", name, "--repo", os.environ["GITHUB_REPOSITORY"]],
-        input=value.encode(), check=True, capture_output=True,
+        input=value.encode(), capture_output=True,
         env=dict(os.environ, GH_TOKEN=GH_PAT),
     )
+    if r.returncode != 0:
+        raise RuntimeError(f"gh secret set: {r.stderr.decode(errors='replace')[:300]}")
+
+
+def save_secret(name, value):
+    """Сохраняет значение в секрет репозитория (нужен секрет GH_PAT).
+
+    Пробует несколько раз двумя способами: потеря нового ключа VK ломает публикацию в VK.
+    """
+    if not GH_PAT:
+        raise RuntimeError("не задан секрет GH_PAT, не могу сохранить " + name)
+    errors = []
+    for attempt in range(5):
+        for method in (_save_secret_api, _save_secret_gh):
+            try:
+                method(name, value)
+                if errors:
+                    print(f"Секрет {name} сохранён с попытки {attempt + 1}")
+                return
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"{method.__name__}: {e}")
+                print(f"Не удалось сохранить {name} ({method.__name__}): {e}")
+        time.sleep(5 * (attempt + 1))
+    raise RuntimeError(f"секрет {name} не сохранён после нескольких попыток: {errors[-1]}")
+
+
+def alert_admins(text):
+    for chat_id in sorted(ADMIN_IDS):
+        try:
+            tg("sendMessage", chat_id=chat_id, text=text)
+        except Exception as e:  # noqa: BLE001
+            print(f"Не удалось отправить тревогу {chat_id}: {e}")
 
 
 def vk_id_request(data):
@@ -673,7 +724,14 @@ def vk_token():
     })
     new_refresh = d.get("refresh_token")
     if new_refresh and new_refresh != VK_REFRESH_TOKEN:
-        save_secret("VK_REFRESH_TOKEN", new_refresh)  # VK выдаёт новый refresh-токен взамен старого
+        # VK выдаёт новый refresh-токен взамен старого, старый сразу перестаёт работать
+        try:
+            save_secret("VK_REFRESH_TOKEN", new_refresh)
+        except Exception as e:  # noqa: BLE001
+            alert_admins("🚨 Кросспостинг: не удалось сохранить новый ключ VK, публикация в VK "
+                         "остановится. Нужно заново войти в VK по ссылке из инструкции.\n"
+                         f"Ошибка: {str(e)[:300]}")
+            raise
     _vk_user_token = d["access_token"]
     print("VK: токен пользователя обновлён")
     return _vk_user_token

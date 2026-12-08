@@ -830,13 +830,56 @@ def vk_group_id():
     return _vk_gid
 
 
+def to_jpeg(path):
+    """Пересохраняет картинку в обычный JPG (VK принимает только JPG, PNG и GIF).
+
+    Слишком большие стороны уменьшаются, прозрачность заливается белым.
+    """
+    try:
+        from PIL import Image
+    except ImportError:
+        return path
+    try:
+        with Image.open(path) as im:
+            im.load()
+            if im.mode in ("RGBA", "LA", "P"):
+                im = im.convert("RGBA")
+                bg = Image.new("RGB", im.size, (255, 255, 255))
+                bg.paste(im, mask=im.split()[-1])
+                im = bg
+            elif im.mode != "RGB":
+                im = im.convert("RGB")
+            if max(im.size) > 4000:
+                im.thumbnail((4000, 4000))
+            out = os.path.splitext(path)[0] + "_vk.jpg"
+            im.save(out, "JPEG", quality=92)
+            return out
+    except Exception as e:  # noqa: BLE001
+        print(f"  VK: не удалось пересохранить картинку в JPG ({e}), отправляю как есть")
+        return path
+
+
 def vk_upload_photo(path):
-    srv = vk("photos.getWallUploadServer", group_id=vk_group_id())
-    with open(path, "rb") as f:
-        up = requests.post(srv["upload_url"], files={"photo": f}, timeout=300).json()
-    saved = vk("photos.saveWallPhoto", group_id=vk_group_id(),
-               server=up["server"], photo=up["photo"], hash=up["hash"])
-    return f"photo{saved[0]['owner_id']}_{saved[0]['id']}"
+    path = to_jpeg(path)
+    last = None
+    for attempt in range(3):
+        srv = vk("photos.getWallUploadServer", group_id=vk_group_id())
+        with open(path, "rb") as f:
+            r = requests.post(srv["upload_url"],
+                              files={"photo": (os.path.basename(path), f, "image/jpeg")}, timeout=300)
+        try:
+            up = r.json()
+        except ValueError:
+            up = {}
+        if up.get("photo") and up["photo"] not in ("[]", "") and up.get("hash"):
+            saved = vk("photos.saveWallPhoto", group_id=vk_group_id(),
+                       server=up["server"], photo=up["photo"], hash=up["hash"])
+            return f"photo{saved[0]['owner_id']}_{saved[0]['id']}"
+        last = f"HTTP {r.status_code}, ответ VK: {r.text[:200]}"
+        print(f"  VK: загрузка фото не принята (попытка {attempt + 1}): {last}")
+        time.sleep(3)
+    size = os.path.getsize(path)
+    raise RuntimeError(f"VK не принял фото ({size // 1024} КБ): {last}")
 
 
 def vk_upload_video(path, name):

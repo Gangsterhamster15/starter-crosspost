@@ -1,3 +1,4 @@
 requests>=2.31
 pynacl>=1.5
 pillow>=10
+telethon>=1.36

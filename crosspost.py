@@ -59,6 +59,11 @@ ADD_TG_LINK = os.environ.get("ADD_TG_LINK") == "1"  # чаты админов, �
 
 SETTLE_SECONDS = 90  # ждём, пока долетят все части альбома
 TG_LIMIT_BYTES = 20 * 1024 * 1024  # лимит скачивания файлов через Bot API
+# Для видео больше 20 МБ: ключи приложения с my.telegram.org. Бот входит своим токеном
+# через основной протокол Telegram (MTProto), где лимит скачивания 2 ГБ.
+TG_API_ID = os.environ.get("TG_API_ID", "").strip()
+TG_API_HASH = os.environ.get("TG_API_HASH", "").strip()
+BIG_FILES = bool(TG_API_ID and TG_API_HASH)
 MAX_TEXT_LIMIT = 4000
 VK_API_VERSION = "5.199"
 VK_MAX_ATTACHMENTS = 10
@@ -166,12 +171,15 @@ def collect_posts(updates):
             # пост в формате статьи: блоки (абзацы, таблицы, фото...) -> текст + медиа
             text, ents, rich_media = render_rich_message(m["rich_message"])
             p["text"], p["entities"] = text, ents
+            for item in rich_media:
+                item["src_chat"], item["src_msg"] = src_chat, src_msg_id
             p["media"].extend(rich_media)
         elif m.get("text") and not p["text"]:
             p["text"], p["entities"] = m["text"], m.get("entities", [])
         elif m.get("caption") and not p["text"]:
             p["text"], p["entities"] = m["caption"], m.get("caption_entities", [])
 
+        media_before = len(p["media"])
         if m.get("photo"):
             best = m["photo"][-1]
             p["media"].append({"kind": "photo", "file_id": best["file_id"], "size": best.get("file_size", 0)})
@@ -181,6 +189,8 @@ def collect_posts(updates):
         elif m.get("animation"):
             v = m["animation"]
             p["media"].append({"kind": "video", "file_id": v["file_id"], "size": v.get("file_size", 0)})
+        for item in p["media"][media_before:]:  # откуда скачать файл, если он больше 20 МБ
+            item["src_chat"], item["src_msg"] = src_chat, src_msg_id
     # «тест» мог прийти сразу после пересылки (комментарий к пересылке): привязываем к ней
     for chat_id, (uid, date, mode) in list(preview_cmd.items()):
         prev = [q for q in posts if q.get("reply_to") == chat_id and q["first_update"] < uid
@@ -202,7 +212,7 @@ def send_preview(p):
     head = [f"🔎 Тест: пост не опубликован.\nВложения: фото {photos}, видео {videos}."]
     if len(p["media"]) > VK_MAX_ATTACHMENTS:
         head.append(f"⚠️ В VK такой пост не выйдет: больше {VK_MAX_ATTACHMENTS} вложений.")
-    big = [m for m in p["media"] if m.get("size", 0) > TG_LIMIT_BYTES]
+    big = [m for m in p["media"] if m.get("size", 0) > TG_LIMIT_BYTES and not can_fetch_big(m)]
     if big:
         head.append(f"⚠️ Не выйдет нигде: {len(big)} видео больше 20 МБ.")
     if len(max_html) > MAX_TEXT_LIMIT:
@@ -226,6 +236,41 @@ def send_preview(p):
     send("— VK —\n\n" + vk_text)
     send("— MAX —\n\n" + max_html, html_mode=True)
     print(f"Пост {p['message_id']}: отправлен предпросмотр в личку")
+
+
+def can_fetch_big(item):
+    """Большой файл можно скачать, если заданы ключи и пост пришёл из канала."""
+    chat = item.get("src_chat") or {}
+    return BIG_FILES and chat.get("type") == "channel" and bool(item.get("src_msg"))
+
+
+def download_big(queue, folder):
+    """Скачивает файлы больше 20 МБ через MTProto (Telethon) токеном бота."""
+    import asyncio
+
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+
+    async def run():
+        client = TelegramClient(StringSession(), int(TG_API_ID), TG_API_HASH)
+        await client.start(bot_token=TG_TOKEN)
+        try:
+            for i, item in queue:
+                chat = item["src_chat"]
+                entity = chat.get("username") or int(chat["id"])
+                msg = await client.get_messages(entity, ids=item["src_msg"])
+                if not msg or not msg.media:
+                    raise RuntimeError(f"сообщение {item['src_msg']} не найдено или без файла")
+                mb = (item.get("size") or 0) // (1024 * 1024)
+                print(f"  Скачиваю большое видео ({mb} МБ) через основной протокол Telegram…")
+                path = await client.download_media(msg, file=os.path.join(folder, f"m{i}_big"))
+                if not path or not os.path.exists(path):
+                    raise RuntimeError("файл не скачался")
+                item["path"] = path
+        finally:
+            await client.disconnect()
+
+    asyncio.run(run())
 
 
 def download(file_id, folder, name):
@@ -1249,24 +1294,39 @@ def process(p):
         print(f"  Публикую только в {p['mode']} (по команде)")
 
     with tempfile.TemporaryDirectory() as tmp:
-        media, too_big = [], 0
+        media, too_big, big_queue = [], 0, []
         for i, item in enumerate(p["media"]):
             if item["size"] and item["size"] > TG_LIMIT_BYTES:
-                too_big += 1
+                if can_fetch_big(item):
+                    big_queue.append((i, item))
+                    media.append(item)
+                else:
+                    too_big += 1
                 continue
             try:
                 item["path"] = download(item["file_id"], tmp, f"m{i}")
                 media.append(item)
             except Exception as e:  # noqa: BLE001
-                if "too big" in str(e).lower():
-                    too_big += 1
-                else:
+                if "too big" not in str(e).lower():
                     raise
+                if can_fetch_big(item):
+                    big_queue.append((i, item))
+                    media.append(item)
+                else:
+                    too_big += 1
+        if big_queue and not too_big:
+            try:
+                download_big(big_queue, tmp)
+            except Exception as e:  # noqa: BLE001
+                reason = f"не удалось скачать большое видео из Telegram: {str(e)[:200]}. Пост не опубликован нигде"
+                print("  " + reason)
+                return {name: reason for name in platforms}
 
         print(f"Пост {p['message_id']}: текст {len(p['text'])} симв., медиа {len(p['media'])}")
         if too_big:
-            reason = (f"{too_big} видео больше 20 МБ, Telegram не отдаёт такие файлы боту. "
-                      "Пост не опубликован нигде")
+            reason = (f"{too_big} видео больше 20 МБ, Telegram не отдаёт такие файлы боту"
+                      + ("" if BIG_FILES else " (не заданы секреты TG_API_ID и TG_API_HASH)")
+                      + ". Пост не опубликован нигде")
             print("  " + reason)
             return {name: reason for name in platforms}
 
